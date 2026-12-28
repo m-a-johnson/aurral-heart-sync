@@ -1,0 +1,43 @@
+{
+  "id": "heart-sync",
+  "name": "Heart Sync",
+  "version": "0.1.0",
+  "api": 2,
+  "description": "Downloads the songs you heart in Music Assistant and Navidrome. One heart gets one song, not the album.",
+  "repository": "https://github.com/m-a-johnson/aurral-heart-sync",
+  "uses": ["Your Music Assistant favourites", "Your Navidrome starred songs"],
+  "settings": [
+    {
+      "key": "dryRun",
+      "label": "Dry run",
+      "type": "boolean",
+      "default": true,
+      "help": "Only log what would be requested. Turn this off to start downloading."
+    },
+    {
+      "key": "maUrl",
+      "label": "Music Assistant URL",
+      "type": "text",
+      "placeholder": "http://192.168.1.10:8095",
+      "help": "Leave empty to skip Music Assistant."
+    },
+    {
+      "key": "maToken",
+      "label": "Music Assistant token",
+      "type": "password",
+      "help": "A long-lived access token from your Music Assistant user profile."
+    },
+    {
+      "key": "navidromeUrl",
+      "label": "Navidrome URL",
+      "type": "text",
+      "placeholder": "http://navidrome:4533",
+      "help": "Leave empty to skip Navidrome."
+    },
+    { "key": "navidromeUser", "label": "Navidrome username", "type": "text" },
+    { "key": "navidromePassword", "label": "Navidrome password", "type": "password" }
+  ],
+  "test": true,
+  "schedule": "15m",
+  "apiAccess": true
+}
