@@ -53,7 +53,7 @@ The notification URL is for an [Apprise API](https://github.com/caronc/apprise-a
 
 ## Good to know
 
-- Aurral checks every 15 minutes. That is the shortest schedule it offers plugins.
+- The plugin checks every 15 minutes, which is the shortest schedule Aurral offers plugins. **Check for new hearts** can make it as slow as once a day. After a problem, it tries again within 15 minutes whatever you chose.
 - Hearts from before the first check are never acted on. Neither is something you un-heart and heart again.
 - Removing a heart never deletes a file or unfollows an artist.
 - Each check handles up to 25 songs, and up to 5 albums and artists together. The rest wait for the next one.

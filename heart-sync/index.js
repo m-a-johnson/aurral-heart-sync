@@ -17,6 +17,10 @@ const REPORT_FILE = "needs-attention.txt";
 // About an hour. A restart or an update shouldn't send a notification.
 const RUNS_BEFORE_ALERT = 4;
 const MAX_LISTED = 10;
+// Aurral calls every 15 minutes. A slower setting skips the calls in between.
+const INTERVAL_MINUTES = { "15m": 0, "30m": 30, "1h": 60, "6h": 360, "24h": 1440 };
+// Aurral's calls don't land exactly on time.
+const SLACK_MINUTES = 5;
 const MBID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 const clean = (value) => String(value ?? "").trim();
@@ -556,6 +560,13 @@ const HANDLERS = {
   },
 };
 
+function isDue(settings, state) {
+  const minutes = INTERVAL_MINUTES[settings.interval] ?? 0;
+  const passed = (Date.now() - Date.parse(state.checkedAt ?? 0)) / 60_000;
+  // A clock that was set back must not stop the checks.
+  return passed < 0 || passed >= minutes - SLACK_MINUTES;
+}
+
 const isDone = (entry) => entry && !["retry", "preview"].includes(entry.status);
 
 async function attempt(heart, api) {
@@ -631,6 +642,7 @@ async function syncKind(source, kind, hearts, context) {
   });
   for (const heart of waiting) {
     if (context.left[budget] <= 0) {
+      context.unfinished = true;
       console.warn(`Reached the limit for this run. ${source.name} ${kind}s carry on next time`);
       return;
     }
@@ -639,6 +651,7 @@ async function syncKind(source, kind, hearts, context) {
       await handleHeart(heart, context);
     } catch (error) {
       if (!(error instanceof Busy)) throw error;
+      context.unfinished = true;
       console.warn(`${label(heart)}: waiting for the next run. ${error.message}`);
       continue;
     }
@@ -666,13 +679,16 @@ export default {
 
   async scheduled({ settings, dataFolder, api }) {
     if (!api) throw new Error("Turn on Admin access for this plugin");
+    const startedAt = new Date().toISOString();
+    const state = await loadState(dataFolder);
+    if (!isDue(settings, state)) return;
     const context = {
       settings,
       dataFolder,
       api,
       dryRun: settings.dryRun !== false,
       left: { songs: MAX_PER_RUN, big: MAX_BIG_PER_RUN },
-      state: await loadState(dataFolder),
+      state,
     };
     const kinds = wantedKinds(settings);
     const problems = [];
@@ -685,6 +701,8 @@ export default {
         problems.push(error.message);
       }
     }
+    // Anything left over carries on at Aurral's next call, whatever the setting.
+    if (!problems.length && !context.unfinished) state.checkedAt = startedAt;
     await report(context, problems);
     if (problems.length) throw new Error(problems.join(". "));
   },

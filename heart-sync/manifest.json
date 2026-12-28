@@ -1,7 +1,7 @@
 {
   "id": "heart-sync",
   "name": "Heart Sync",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "api": 2,
   "description": "Heart a song or album in Music Assistant or Navidrome to download it. Heart an artist to follow their new releases.",
   "repository": "https://github.com/m-a-johnson/aurral-heart-sync",
@@ -17,6 +17,20 @@
       "type": "boolean",
       "default": true,
       "help": "Only log what would be requested. Turn this off to start downloading."
+    },
+    {
+      "key": "interval",
+      "label": "Check for new hearts",
+      "type": "select",
+      "default": "15m",
+      "options": [
+        { "value": "15m", "label": "Every 15 minutes" },
+        { "value": "30m", "label": "Every 30 minutes" },
+        { "value": "1h", "label": "Every hour" },
+        { "value": "6h", "label": "Every 6 hours" },
+        { "value": "24h", "label": "Once a day" }
+      ],
+      "help": "Aurral can't run plugins more often than every 15 minutes."
     },
     {
       "key": "albums",

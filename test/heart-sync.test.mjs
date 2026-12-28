@@ -493,3 +493,40 @@ test("Test sends a notification and names an empty Apprise key", async (t) => {
   apprise.status = 204;
   await assert.rejects(plugin.test(input), /nothing saved under that key/);
 });
+
+const minutesPass = async (minutes) => {
+  const file = path.join(input.dataFolder, "state.json");
+  const saved = JSON.parse(await readFile(file));
+  saved.checkedAt = new Date(Date.parse(saved.checkedAt) - minutes * 60_000).toISOString();
+  await writeFile(file, JSON.stringify(saved));
+};
+
+test("a slower interval skips the calls in between", async () => {
+  input.settings.interval = "1h";
+  await run();
+  hearts.ma.push(maTrack(2, "New", "Waits", "B"));
+  for (let call = 0; call < 3; call += 1) {
+    await minutesPass(15);
+    await run();
+  }
+  assert.deepEqual(titles(), []);
+  await minutesPass(14);
+  await run();
+  assert.deepEqual(titles(), ["Waits"]);
+});
+
+test("a problem or leftover hearts carry on at the next call, not the next interval", async () => {
+  input.settings.interval = "24h";
+  input.settings.maToken = "wrong";
+  await assert.rejects(run());
+  input.settings.maToken = LOGIN.maToken;
+  await run();
+  await minutesPass(1440);
+  for (let id = 2; id < 32; id += 1) hearts.ma.push(maTrack(id, "New", `Song ${id}`, "B"));
+  await run();
+  await run();
+  assert.equal(titles().length, 30);
+  hearts.ma.push(maTrack(99, "New", "Tomorrow", "B"));
+  await run();
+  assert.equal(titles().length, 30);
+});
