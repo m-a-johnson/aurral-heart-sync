@@ -1,13 +1,14 @@
 {
   "id": "heart-sync",
   "name": "Heart Sync",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "api": 2,
   "description": "Heart a song or album in Music Assistant or Navidrome to download it. Heart an artist to follow their new releases.",
   "repository": "https://github.com/m-a-johnson/aurral-heart-sync",
   "uses": [
     "Your Music Assistant favourites",
-    "Your Navidrome starred songs"
+    "Your Navidrome starred songs",
+    "Your Apprise server, if you add one"
   ],
   "settings": [
     {
@@ -60,6 +61,13 @@
       "key": "navidromePassword",
       "label": "Navidrome password",
       "type": "password"
+    },
+    {
+      "key": "notifyUrl",
+      "label": "Apprise notification URL",
+      "type": "text",
+      "placeholder": "http://apprise:8000/notify/your-key",
+      "help": "Tells you when a heart couldn't be handled. Leave empty for no notifications."
     }
   ],
   "test": true,

@@ -13,6 +13,10 @@ const MAX_PER_RUN = 25;
 const MAX_BIG_PER_RUN = 5;
 const MAX_ATTEMPTS = 5;
 const STATE_FILE = "state.json";
+const REPORT_FILE = "needs-attention.txt";
+// About an hour. A restart or an update shouldn't send a notification.
+const RUNS_BEFORE_ALERT = 4;
+const MAX_LISTED = 10;
 const MBID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 const clean = (value) => String(value ?? "").trim();
@@ -240,6 +244,7 @@ const wantedKinds = (settings) =>
 const SOURCES = [
   {
     id: "musicAssistant",
+    prefix: "spotify",
     name: "Music Assistant",
     isOn: (settings) => Boolean(clean(settings.maUrl)),
     async read(settings, kinds) {
@@ -258,6 +263,7 @@ const SOURCES = [
   },
   {
     id: "navidrome",
+    prefix: "navidrome",
     name: "Navidrome",
     isOn: (settings) => Boolean(clean(settings.navidromeUrl)),
     async read(settings, kinds) {
@@ -300,11 +306,91 @@ async function loadState(dataFolder) {
   }
 }
 
-async function saveState(dataFolder, state) {
+async function replaceFile(dataFolder, name, text) {
   await mkdir(dataFolder, { recursive: true });
-  const target = path.join(dataFolder, STATE_FILE);
-  await writeFile(`${target}.tmp`, JSON.stringify(state, null, 2));
+  const target = path.join(dataFolder, name);
+  await writeFile(`${target}.tmp`, text);
   await rename(`${target}.tmp`, target);
+}
+
+const saveState = (dataFolder, state) =>
+  replaceFile(dataFolder, STATE_FILE, JSON.stringify(state, null, 2));
+
+// ── Needs attention ─────────────────────────────────────────────────────────
+
+const needsAttention = (entry) => entry.status === "unmatched" || entry.status === "failed";
+
+const describe = (entry) => {
+  const name = entry.title ? `${entry.artist} - ${entry.title}` : `${entry.artist} (artist)`;
+  return entry.status === "unmatched"
+    ? `${name}: no certain match in Aurral`
+    : `${name}: Aurral refused it ${entry.attempts} times. ${entry.error}`;
+};
+
+// Un-hearting something is how a listener clears it from the list.
+function dismissUnhearted(source, kind, hearts, state) {
+  const current = new Set(hearts.map((heart) => heart.key));
+  const prefix = `${source.prefix}:${kind === "song" ? "" : `${kind}:`}`;
+  for (const [key, entry] of Object.entries(state.songs)) {
+    const sameList =
+      key.startsWith(prefix) && (kind !== "song" || !/^\w+:(album|artist):/.test(key));
+    if (sameList && needsAttention(entry) && !current.has(key)) entry.status = "dismissed";
+  }
+}
+
+// Works with Apprise's saved configurations, such as http://apprise:8000/notify/home.
+async function notify(settings, title, body, type) {
+  const answer = await request("the notification server", clean(settings.notifyUrl), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ title, body, type }),
+  });
+  // Some Apprise versions answer 204 when nothing is saved under the key.
+  if (answer.status === 204 || answer.status === 404)
+    throw new Error("Apprise has nothing saved under that key. Check the notification URL");
+  if (answer.status === 424)
+    throw new Error("Apprise couldn't deliver the notification. Check its own settings");
+  if (!answer.ok) throw new Error(`The notification server answered ${answer.status}`);
+}
+
+async function report({ settings, dataFolder, state }, problems) {
+  const problem = problems.join(". ");
+  state.trouble = problem ? { ...state.trouble, runs: (state.trouble?.runs ?? 0) + 1 } : {};
+  const stuck = state.trouble.runs >= RUNS_BEFORE_ALERT;
+  const open = Object.values(state.songs).filter(needsAttention);
+
+  const sections = [`Heart Sync, last checked ${new Date().toString()}`];
+  if (problem) sections.push(`The last check had a problem:\n- ${problem}`);
+  if (open.length)
+    sections.push(
+      `These hearts were not handled. Add them in Aurral yourself. Remove the heart to clear one from this list:\n${open
+        .map((entry) => `- ${entry.at?.slice(0, 10) ?? ""} ${describe(entry)}`)
+        .join("\n")}`,
+    );
+  if (sections.length === 1) sections.push("Nothing needs your attention.");
+  await replaceFile(dataFolder, REPORT_FILE, `${sections.join("\n\n")}\n`);
+
+  if (clean(settings.notifyUrl)) {
+    // Marked only once sent, so a notification server that is down delays the news.
+    try {
+      const news = open.filter((entry) => !entry.notified);
+      if (news.length) {
+        const lines = news.slice(0, MAX_LISTED).map(describe);
+        if (news.length > MAX_LISTED)
+          lines.push(`And ${news.length - MAX_LISTED} more in ${REPORT_FILE}`);
+        const title = `Heart Sync couldn't handle ${count(news.length, "heart")}`;
+        await notify(settings, title, lines.join("\n"), "warning");
+        for (const entry of news) entry.notified = true;
+      }
+      if (stuck && !state.trouble.notified) {
+        await notify(settings, "Heart Sync has stopped working", problem, "failure");
+        state.trouble.notified = true;
+      }
+    } catch (error) {
+      console.warn(`Couldn't send a notification, trying again next run. ${error.message}`);
+    }
+  }
+  await saveState(dataFolder, state);
 }
 
 // ── Aurral ──────────────────────────────────────────────────────────────────
@@ -537,6 +623,7 @@ async function syncKind(source, kind, hearts, context) {
     );
     return;
   }
+  dismissUnhearted(source, kind, hearts, state);
   const budget = kind === "song" ? "songs" : "big";
   const waiting = hearts.filter((heart) => {
     const entry = state.songs[heart.key];
@@ -570,12 +657,17 @@ export default {
         `${source.name}: ${kinds.map((kind) => count(hearts[kind].length, kind)).join(", ")}`,
       );
     }
-    return { message: `Connected. Hearts found in ${found.join(". ")}` };
+    const sent = Boolean(clean(settings.notifyUrl));
+    if (sent) await notify(settings, "Heart Sync test", "Notifications work.", "info");
+    return {
+      message: `Connected. Hearts found in ${found.join(". ")}${sent ? ". Test notification sent" : ""}`,
+    };
   },
 
   async scheduled({ settings, dataFolder, api }) {
     if (!api) throw new Error("Turn on Admin access for this plugin");
     const context = {
+      settings,
       dataFolder,
       api,
       dryRun: settings.dryRun !== false,
@@ -593,6 +685,7 @@ export default {
         problems.push(error.message);
       }
     }
+    await report(context, problems);
     if (problems.length) throw new Error(problems.join(". "));
   },
 };

@@ -407,3 +407,89 @@ test("a missing Navidrome username is named", async () => {
   input.settings.navidromeUser = "";
   await assert.rejects(plugin.test(input), /Add your Navidrome username/);
 });
+
+const listed = () => readFile(path.join(input.dataFolder, "needs-attention.txt"), "utf8");
+
+async function startApprise() {
+  const messages = [];
+  const fake = { messages, status: 200 };
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    if (fake.status === 200) messages.push(JSON.parse(raw));
+    response.writeHead(fake.status).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  input.settings.notifyUrl = `http://127.0.0.1:${server.address().port}/notify/home`;
+  return Object.assign(fake, { close: () => server.close() });
+}
+
+test("an unmatched album is listed and notified once, until it is un-hearted", async (t) => {
+  const apprise = await startApprise();
+  t.after(apprise.close);
+  await run();
+  assert.match(await listed(), /Nothing needs your attention/);
+  hearts.maAlbums = [maAlbum(1, "A", "Missing")];
+  hearts.navidromeArtists = [starredArtist("x", "Nobody")];
+  await run();
+  await run();
+  assert.equal(apprise.messages.length, 1);
+  assert.equal(apprise.messages[0].title, "Heart Sync couldn't handle 2 hearts");
+  assert.match(apprise.messages[0].body, /A - Missing: no certain match/);
+  assert.match(await listed(), /A - Missing[^]*Nobody \(artist\)/);
+  hearts.maAlbums = [];
+  await run();
+  assert.doesNotMatch(await listed(), /Missing/);
+  assert.match(await listed(), /Nobody/);
+  hearts.maAlbums = [maAlbum(1, "A", "Missing")];
+  await run();
+  assert.doesNotMatch(await listed(), /Missing/);
+  assert.equal(apprise.messages.length, 1);
+});
+
+test("a notification that can't be sent goes out later", async (t) => {
+  const apprise = await startApprise();
+  t.after(apprise.close);
+  await run();
+  hearts.maAlbums = [maAlbum(1, "A", "Missing")];
+  apprise.status = 424;
+  await run();
+  apprise.status = 200;
+  await run();
+  await run();
+  assert.equal(apprise.messages.length, 1);
+});
+
+test("a service that stays down is notified once, and again after it recovered", async (t) => {
+  const apprise = await startApprise();
+  t.after(apprise.close);
+  await run();
+  for (const expected of [1, 2]) {
+    input.settings.maToken = "wrong";
+    for (let check = 0; check < 3; check += 1) await assert.rejects(run());
+    assert.equal(apprise.messages.length, expected - 1);
+    for (let check = 0; check < 3; check += 1) await assert.rejects(run());
+    assert.equal(apprise.messages.length, expected);
+    assert.match(await listed(), /Music Assistant rejected the token/);
+    input.settings.maToken = LOGIN.maToken;
+    await run();
+    assert.doesNotMatch(await listed(), /rejected/);
+  }
+});
+
+test("a song Aurral keeps refusing is listed without a notification URL too", async () => {
+  await run();
+  hearts.ma.push(maTrack(2, "New", "Broken", "B"));
+  aurral.status = 500;
+  for (let attempt = 0; attempt < 5; attempt += 1) await run();
+  assert.match(await listed(), /New - Broken: Aurral refused it 5 times/);
+});
+
+test("Test sends a notification and names an empty Apprise key", async (t) => {
+  const apprise = await startApprise();
+  t.after(apprise.close);
+  assert.match((await plugin.test(input)).message, /Test notification sent/);
+  assert.equal(apprise.messages.length, 1);
+  apprise.status = 204;
+  await assert.rejects(plugin.test(input), /nothing saved under that key/);
+});
