@@ -1,10 +1,14 @@
 # Heart Sync for Aurral
 
-An [Aurral](https://github.com/lklynet/aurral) plugin. Heart a song in Music Assistant or Navidrome, and Aurral downloads that song. One heart gets one song, not the album.
+An [Aurral](https://github.com/lklynet/aurral) plugin. Press the heart in Music Assistant or Navidrome, and Aurral gets the music.
 
-- **Spotify songs in Music Assistant:** Aurral downloads the song from your own download sources.
-- **Aurral flow songs in Navidrome:** Aurral keeps the song before the flow rotates it out.
-- **Songs you already own:** skipped, on whichever album you own them.
+| You heart | Aurral |
+| --- | --- |
+| A song | Downloads that song, not the album. A song from an Aurral flow is kept before the flow rotates it out |
+| An album | Downloads the songs you're missing from it |
+| An artist | Follows them for **new releases only**. For older albums, change the artist's rules in Aurral |
+
+Music you already own is skipped. In Music Assistant, this works for Spotify music.
 
 ## Before you install
 
@@ -13,7 +17,7 @@ An [Aurral](https://github.com/lklynet/aurral) plugin. Heart a song in Music Ass
 - Aurral needs at least one download source.
 - Aurral's plugin system is in beta, so an Aurral update can break this plugin.
 
-This plugin asks for **admin access** to Aurral, because Aurral requires it for anything that runs on a schedule. It uses that access to look up and request single songs.
+This plugin asks for **admin access** to Aurral, because Aurral requires it for anything that runs on a schedule. It uses that access to look up music, request songs and albums, and follow artists.
 
 ## Set up
 
@@ -29,19 +33,22 @@ This plugin asks for **admin access** to Aurral, because Aurral requires it for 
 
 3. Save, then select **Test**.
 4. Turn the plugin on and leave **Dry run** on.
-5. Wait for the first check, up to 15 minutes. It notes your existing hearts and downloads none of them.
-6. Heart a new song. The next check logs what it would do, under `plugin:heart-sync` in **Settings > System > Logs**.
-7. Turn **Dry run** off when you're happy. Songs hearted during the dry run are then requested.
+5. Wait for the first check, up to 15 minutes. It notes your existing hearts and acts on none of them.
+6. Heart something new. The next check logs what it would do, under `plugin:heart-sync` in **Settings > System > Logs**.
+7. Turn **Dry run** off when you're happy. Anything hearted during the dry run is then requested.
 
 ## Good to know
 
 - Aurral checks every 15 minutes. That is the shortest schedule it offers plugins.
-- Hearts from before the first check are never downloaded. Neither is a song you un-heart and heart again.
-- Removing a heart never deletes a file.
-- Each check requests up to 25 songs. The rest wait for the next one.
+- Hearts from before the first check are never acted on. Neither is something you un-heart and heart again.
+- Removing a heart never deletes a file or unfollows an artist.
+- Each check handles up to 25 songs, and up to 5 albums and artists together. The rest wait for the next one.
+- An artist you already follow keeps their rules.
+- Albums and artists are matched by exact name, ignoring notes like "Remastered" or "Deluxe Edition". "Taylor's Version" counts as a different album. Without a certain match, the plugin skips it and says so in the log, and you can add it in Aurral yourself.
+- Turn off **Download hearted albums** or **Follow hearted artists** if you only want songs.
 - If Aurral refuses a song five times, the plugin gives up on it and says so in the log. A song Aurral accepted but can't find is in Aurral's **Activity**, and Aurral keeps retrying it.
 - Anyone who can heart songs on these accounts can start downloads.
-- Only Spotify songs are read from Music Assistant. Hearting a Navidrome song there also stars it in Navidrome, which is where this plugin picks it up.
+- Only Spotify music is read from Music Assistant. Hearting Navidrome music there also stars it in Navidrome, which is where this plugin picks it up.
 
 To start over, remove and reinstall the plugin. Every current heart is then treated as existing.
 

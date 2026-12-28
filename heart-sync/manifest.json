@@ -1,11 +1,14 @@
 {
   "id": "heart-sync",
   "name": "Heart Sync",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api": 2,
-  "description": "Downloads the songs you heart in Music Assistant and Navidrome. One heart gets one song, not the album.",
+  "description": "Heart a song or album in Music Assistant or Navidrome to download it. Heart an artist to follow their new releases.",
   "repository": "https://github.com/m-a-johnson/aurral-heart-sync",
-  "uses": ["Your Music Assistant favourites", "Your Navidrome starred songs"],
+  "uses": [
+    "Your Music Assistant favourites",
+    "Your Navidrome starred songs"
+  ],
   "settings": [
     {
       "key": "dryRun",
@@ -13,6 +16,20 @@
       "type": "boolean",
       "default": true,
       "help": "Only log what would be requested. Turn this off to start downloading."
+    },
+    {
+      "key": "albums",
+      "label": "Download hearted albums",
+      "type": "boolean",
+      "default": true,
+      "help": "Hearting an album downloads all of it."
+    },
+    {
+      "key": "artists",
+      "label": "Follow hearted artists",
+      "type": "boolean",
+      "default": true,
+      "help": "Downloads new releases only. Change an artist's rules in Aurral to get older albums."
     },
     {
       "key": "maUrl",
@@ -34,8 +51,16 @@
       "placeholder": "http://navidrome:4533",
       "help": "Leave empty to skip Navidrome."
     },
-    { "key": "navidromeUser", "label": "Navidrome username", "type": "text" },
-    { "key": "navidromePassword", "label": "Navidrome password", "type": "password" }
+    {
+      "key": "navidromeUser",
+      "label": "Navidrome username",
+      "type": "text"
+    },
+    {
+      "key": "navidromePassword",
+      "label": "Navidrome password",
+      "type": "password"
+    }
   ],
   "test": true,
   "schedule": "15m",

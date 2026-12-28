@@ -1,4 +1,5 @@
-// Heart Sync: asks Aurral for each song hearted in Music Assistant or Navidrome.
+// Heart Sync: a hearted song or album is downloaded, and a hearted artist is
+// followed for new releases. Hearts come from Music Assistant and Navidrome.
 // No dependencies, so this file is the whole plugin.
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -8,12 +9,16 @@ const PAGE_SIZE = 500;
 const REQUEST_TIMEOUT_MS = 20_000;
 // Stops one bad answer from a server turning into hundreds of downloads.
 const MAX_PER_RUN = 25;
+// Albums and artists each lead to many downloads, so fewer go through at once.
+const MAX_BIG_PER_RUN = 5;
 const MAX_ATTEMPTS = 5;
 const STATE_FILE = "state.json";
+const MBID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 const clean = (value) => String(value ?? "").trim();
 const baseUrl = (value) => clean(value).replace(/\/+$/, "");
-const label = (song) => `${song.artist} - ${song.title}`;
+const label = (heart) =>
+  heart.kind === "artist" ? heart.artist : `${heart.artist} - ${heart.title}`;
 
 // Errors name the service, never the URL, because Navidrome puts its login there.
 async function request(service, url, options = {}) {
@@ -27,6 +32,45 @@ async function request(service, url, options = {}) {
   return { status: response.status, ok: response.ok, body };
 }
 
+// ── Names ───────────────────────────────────────────────────────────────────
+
+const EDITION_WORDS = new Set(
+  (
+    "remaster remastered deluxe super expanded anniversary special limited bonus track tracks " +
+    "edition version explicit clean digital original mono stereo reissue the and with"
+  ).split(" "),
+);
+
+const words = (value) =>
+  clean(value)
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "")
+    .replace(/&/g, " and ")
+    .replace(/['’‘`]/g, "")
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+
+// "2011 Remaster" is the same album. "Taylor's Version" is a different one.
+const isEdition = (text) => {
+  const list = words(text);
+  return (
+    list.length > 0 &&
+    list.every((word) => EDITION_WORDS.has(word) || /^\d+(st|nd|rd|th)?$/.test(word)) &&
+    list.some((word) => EDITION_WORDS.has(word))
+  );
+};
+
+const withoutEdition = (title) =>
+  clean(title)
+    .replace(/\s*[([]([^()[\]]*)[)\]]/g, (whole, inside) => (isEdition(inside) ? "" : whole))
+    .trim() || clean(title);
+
+// Titles written only in symbols keep their own spelling.
+const nameKey = (value) => words(value).join(" ") || clean(value).toLowerCase();
+const albumKey = (title) => nameKey(withoutEdition(title));
+const artistKey = (name) => nameKey(name).replace(/^the /, "");
+
 // ── Music Assistant ─────────────────────────────────────────────────────────
 
 // Music Assistant keeps "Live" or "Acoustic" apart from the title.
@@ -37,27 +81,60 @@ function fullTitle(name, version) {
   return `${title} (${extra})`;
 }
 
-export function songFromMusicAssistant(item) {
+// The Spotify ID of a heart, or null for one this plugin doesn't handle here.
+function spotifyId(item) {
   const mappings = item?.provider_mappings ?? [];
-  // A song Navidrome also has gets its star there, so the Navidrome side handles it.
+  // Anything Navidrome also has gets its star there, so the Navidrome side handles it.
   if (mappings.some((mapping) => mapping.provider_domain === "opensubsonic")) return null;
-  const spotify = mappings.find((mapping) => mapping.provider_domain === "spotify");
+  return mappings.find((mapping) => mapping.provider_domain === "spotify")?.item_id ?? null;
+}
+
+const milliseconds = (seconds) => (Number(seconds) > 0 ? Math.round(Number(seconds) * 1000) : null);
+
+export function songFromMusicAssistant(item) {
+  const id = spotifyId(item);
   const artist = clean(item?.artists?.[0]?.name);
   const title = fullTitle(item?.name, item?.version);
-  if (!spotify || !artist || !title) return null;
-  const seconds = Number(item.duration);
+  if (!id || !artist || !title) return null;
   return {
-    key: `spotify:${spotify.item_id}`,
+    kind: "song",
+    key: `spotify:${id}`,
     artist,
     title,
     album: clean(item.album?.name) || null,
-    durationMs: seconds > 0 ? Math.round(seconds * 1000) : null,
+    durationMs: milliseconds(item.duration),
   };
 }
 
-async function maFavourites(settings, limit = PAGE_SIZE) {
+export function albumFromMusicAssistant(item) {
+  const id = spotifyId(item);
+  const artist = clean(item?.artists?.[0]?.name);
+  const title = fullTitle(item?.name, item?.version);
+  if (!id || !artist || !title) return null;
+  return {
+    kind: "album",
+    key: `spotify:album:${id}`,
+    artist,
+    title,
+    link: `https://open.spotify.com/album/${id}`,
+  };
+}
+
+export function artistFromMusicAssistant(item) {
+  const id = spotifyId(item);
+  const artist = clean(item?.name);
+  if (!id || !artist) return null;
+  return {
+    kind: "artist",
+    key: `spotify:artist:${id}`,
+    artist,
+    link: `https://open.spotify.com/artist/${id}`,
+  };
+}
+
+async function maFavourites(settings, list) {
   const items = [];
-  for (let offset = 0; ; offset += limit) {
+  for (let offset = 0; ; offset += PAGE_SIZE) {
     const { status, ok, body } = await request(
       "Music Assistant",
       `${baseUrl(settings.maUrl)}/api`,
@@ -69,8 +146,14 @@ async function maFavourites(settings, limit = PAGE_SIZE) {
         },
         body: JSON.stringify({
           message_id: "heart-sync",
-          command: "music/tracks/library_items",
-          args: { favorite: true, limit, offset, order_by: "timestamp_added", summary: false },
+          command: `music/${list}/library_items`,
+          args: {
+            favorite: true,
+            limit: PAGE_SIZE,
+            offset,
+            order_by: "timestamp_added",
+            summary: false,
+          },
         }),
       },
     );
@@ -78,28 +161,49 @@ async function maFavourites(settings, limit = PAGE_SIZE) {
     if (status === 403) throw new Error("This Music Assistant user can't read the library");
     if (!ok || !Array.isArray(body)) throw new Error(`Music Assistant answered ${status}`);
     items.push(...body);
-    if (body.length < limit) return items;
+    if (body.length < PAGE_SIZE) return items;
   }
 }
 
 // ── Navidrome ───────────────────────────────────────────────────────────────
 
+// Navidrome joins several artists with a bullet. Aurral expects the main one.
+const mainArtist = (name) => clean(name).split(" • ")[0];
+
 export function songFromNavidrome(item) {
   const title = clean(item?.title);
-  // Navidrome joins several artists with a bullet. Aurral expects the main one.
-  const artist = clean(item?.artist).split(" • ")[0];
+  const artist = mainArtist(item?.artist);
   if (!item?.id || !artist || !title) return null;
-  const seconds = Number(item.duration);
   return {
+    kind: "song",
     key: `navidrome:${item.id}`,
     artist,
     title,
     album: clean(item.album) || null,
-    durationMs: seconds > 0 ? Math.round(seconds * 1000) : null,
+    durationMs: milliseconds(item.duration),
+  };
+}
+
+export function albumFromNavidrome(item) {
+  const title = clean(item?.name || item?.album || item?.title);
+  const artist = mainArtist(item?.displayArtist || item?.artist);
+  if (!item?.id || !artist || !title) return null;
+  return { kind: "album", key: `navidrome:album:${item.id}`, artist, title };
+}
+
+export function artistFromNavidrome(item) {
+  const artist = clean(item?.name);
+  if (!item?.id || !artist) return null;
+  return {
+    kind: "artist",
+    key: `navidrome:artist:${item.id}`,
+    artist,
+    mbid: MBID.test(clean(item.musicBrainzId)) ? clean(item.musicBrainzId) : null,
   };
 }
 
 async function navidromeStars(settings) {
+  if (!clean(settings.navidromeUser)) throw new Error("Add your Navidrome username");
   const salt = randomBytes(8).toString("hex");
   const query = new URLSearchParams({
     u: clean(settings.navidromeUser),
@@ -117,25 +221,56 @@ async function navidromeStars(settings) {
   if (!ok || !answer) throw new Error(`Navidrome answered ${status}`);
   if (answer.status !== "ok")
     throw new Error(`Navidrome said: ${answer.error?.message || "unknown error"}`);
-  return answer.starred2?.song ?? [];
+  return answer.starred2 ?? {};
 }
 
 // ── Sources ─────────────────────────────────────────────────────────────────
+
+const KINDS = ["song", "album", "artist"];
+
+// Songs are always on. The other two have a switch.
+const wantedKinds = (settings) =>
+  KINDS.filter(
+    (kind) =>
+      kind === "song" ||
+      (kind === "album" && settings.albums !== false) ||
+      (kind === "artist" && settings.artists !== false),
+  );
 
 const SOURCES = [
   {
     id: "musicAssistant",
     name: "Music Assistant",
-    counts: "hearted Spotify song(s)",
     isOn: (settings) => Boolean(clean(settings.maUrl)),
-    read: async (settings) => (await maFavourites(settings)).map(songFromMusicAssistant),
+    async read(settings, kinds) {
+      const readers = {
+        song: ["tracks", songFromMusicAssistant],
+        album: ["albums", albumFromMusicAssistant],
+        artist: ["artists", artistFromMusicAssistant],
+      };
+      const hearts = {};
+      for (const kind of kinds) {
+        const [list, read] = readers[kind];
+        hearts[kind] = (await maFavourites(settings, list)).map(read).filter(Boolean);
+      }
+      return hearts;
+    },
   },
   {
     id: "navidrome",
     name: "Navidrome",
-    counts: "starred song(s)",
     isOn: (settings) => Boolean(clean(settings.navidromeUrl)),
-    read: async (settings) => (await navidromeStars(settings)).map(songFromNavidrome),
+    async read(settings, kinds) {
+      const stars = await navidromeStars(settings);
+      const readers = {
+        song: songFromNavidrome,
+        album: albumFromNavidrome,
+        artist: artistFromNavidrome,
+      };
+      return Object.fromEntries(
+        kinds.map((kind) => [kind, (stars[kind] ?? []).map(readers[kind]).filter(Boolean)]),
+      );
+    },
   },
 ];
 
@@ -145,7 +280,7 @@ const activeSources = (settings) => {
   return sources;
 };
 
-const readSongs = async (source, settings) => (await source.read(settings)).filter(Boolean);
+const count = (number, kind) => `${number} ${kind}${number === 1 ? "" : "s"}`;
 
 // ── State ───────────────────────────────────────────────────────────────────
 
@@ -174,112 +309,286 @@ async function saveState(dataFolder, state) {
 
 // ── Aurral ──────────────────────────────────────────────────────────────────
 
-// Aurral's download request only counts a song as owned on the same album. This
-// lookup finds it on any album, and leaves out temporary flow files.
-async function isOwned(api, song) {
-  const query = new URLSearchParams({ artistName: song.artist, trackName: song.title });
-  if (song.album) query.set("albumName", song.album);
-  if (song.durationMs) query.set("durationMs", String(song.durationMs));
-  const { ok, body } = await request("Aurral", `${api.url}/library/downloads/track?${query}`, {
-    headers: { "X-Api-Key": api.key },
+const refused = (status) => status === 401 || status === 403;
+const reason = ({ status, body }) =>
+  clean(body?.message || body?.error) || `Aurral answered ${status}`;
+
+async function aurral(api, route, { method = "GET", query, json } = {}) {
+  const search = query ? `?${new URLSearchParams(query)}` : "";
+  const answer = await request("Aurral", `${api.url}${route}${search}`, {
+    method,
+    headers: {
+      "X-Api-Key": api.key,
+      ...(json && { "Content-Type": "application/json" }),
+    },
+    ...(json && { body: JSON.stringify(json) }),
   });
-  return ok && Boolean(body?.owned);
+  if (refused(answer.status))
+    throw new Error("Aurral refused the request. Turn on Admin access for this plugin");
+  return answer;
 }
 
-async function askAurral(api, song) {
-  if (await isOwned(api, song)) return { result: "owned" };
-  const { status, body } = await request("Aurral", `${api.url}/library/downloads/track`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Api-Key": api.key },
-    body: JSON.stringify({
-      artistName: song.artist,
-      trackName: song.title,
-      albumName: song.album,
-      durationMs: song.durationMs,
-    }),
-  });
-  if (status === 401 || status === 403)
-    throw new Error("Aurral refused the request. Turn on Admin access for this plugin");
-  if (status === 200 || status === 202)
-    return { result: body?.alreadyOwned ? "owned" : "requested" };
-  return { error: clean(body?.message || body?.error) || `Aurral answered ${status}` };
+// Aurral's own lookups fail when MusicBrainz or its catalogue is busy. That says
+// nothing about the heart, so it waits for the next run without using a try.
+class Busy extends Error {}
+
+async function lookup(api, route, query) {
+  const answer = await aurral(api, route, { query });
+  if (answer.status >= 500 || answer.status === 429) throw new Busy(reason(answer));
+  return answer.ok ? answer.body : null;
 }
+
+// What Aurral makes of a Spotify link. It is only used to choose between results
+// that already match by name.
+async function linkedIds(api, heart) {
+  if (!heart.link) return {};
+  const answer = await aurral(api, "/search/link", { query: { url: heart.link } });
+  return answer.ok ? { artist: answer.body?.artist?.mbid, album: answer.body?.album?.mbid } : {};
+}
+
+const chooseOne = async (matches, linked) => {
+  if (matches.length < 2) return matches[0] ?? null;
+  const id = await linked();
+  return matches.find((match) => match.id === id) ?? null;
+};
+
+async function artistsNamed(api, name) {
+  const found = await lookup(api, "/search", { scope: "artist", q: name, limit: "25" });
+  return (found?.items ?? []).filter(
+    (item) => MBID.test(item.id ?? "") && artistKey(item.name) === artistKey(name),
+  );
+}
+
+async function findArtist(api, heart) {
+  if (heart.mbid) return { id: heart.mbid, name: heart.artist };
+  const matches = await artistsNamed(api, heart.artist);
+  return chooseOne(matches, async () => (await linkedIds(api, heart)).artist);
+}
+
+const TYPE_ORDER = ["album", "ep", "single"];
+const releaseType = (release) => clean(release["primary-type"]).toLowerCase();
+
+async function releasesNamed(api, artist, title) {
+  const sameTitle = (release) =>
+    MBID.test(release.id ?? "") && albumKey(release.title) === albumKey(title);
+  const page = await lookup(api, `/artists/${artist.id}`, { mode: "discography" });
+  const releases = (page?.["release-groups"] ?? []).filter(sameTitle);
+  if (releases.length) return releases;
+  // Live albums, compilations and soundtracks are listed apart.
+  const archive = await lookup(api, `/artists/${artist.id}/archive`, { q: withoutEdition(title) });
+  return (archive?.items ?? []).filter(sameTitle);
+}
+
+// Goes through the artist, because Aurral's album search reads titles only. When
+// several artists share a name, the one who made the album is the right one.
+async function findAlbum(api, heart) {
+  const matches = [];
+  for (const artist of (await artistsNamed(api, heart.artist)).slice(0, 5)) {
+    const releases = await releasesNamed(api, artist, heart.title);
+    // An album often shares its name with a single from it.
+    const type = TYPE_ORDER.find((wanted) => releases.some((entry) => releaseType(entry) === wanted));
+    for (const { id, title } of releases.filter((entry) => !type || releaseType(entry) === type))
+      matches.push({ id, title, artist });
+  }
+  return chooseOne(matches, async () => (await linkedIds(api, heart)).album);
+}
+
+// Each kind answers with a plan: { skip, note } to do nothing, or { will, did, run }.
+const HANDLERS = {
+  // Aurral's download request only counts a song as owned on the same album. This
+  // lookup finds it on any album, and leaves out temporary flow files.
+  async song(api, song) {
+    const query = { artistName: song.artist, trackName: song.title };
+    if (song.album) query.albumName = song.album;
+    if (song.durationMs) query.durationMs = String(song.durationMs);
+    const { ok, body } = await aurral(api, "/library/downloads/track", { query });
+    if (ok && body?.owned) return { skip: "owned", note: "already owned" };
+    return {
+      will: "request",
+      did: "Requested",
+      run: () =>
+        aurral(api, "/library/downloads/track", {
+          method: "POST",
+          json: {
+            artistName: song.artist,
+            trackName: song.title,
+            albumName: song.album,
+            durationMs: song.durationMs,
+          },
+        }),
+    };
+  },
+
+  async album(api, heart) {
+    const album = await findAlbum(api, heart);
+    if (!album) return { skip: "unmatched", note: "no certain match for this album" };
+    // Aurral only fetches the tracks that are missing, and says when none are.
+    return {
+      will: "download album",
+      did: "Downloading album",
+      run: () =>
+        aurral(api, "/library/albums/request", {
+          method: "POST",
+          json: {
+            albumMbid: album.id,
+            albumName: album.title,
+            artistMbid: album.artist.id,
+            artistName: album.artist.name,
+          },
+        }),
+    };
+  },
+
+  async artist(api, heart) {
+    const artist = await findArtist(api, heart);
+    if (!artist) return { skip: "unmatched", note: "no certain match for this artist" };
+    const route = `/library/artists/${artist.id}`;
+    const current = await lookup(api, `${route}/monitoring`);
+    if (current?.monitored) return { skip: "owned", note: "already followed" };
+    return {
+      will: "follow, new releases only",
+      did: "Following, new releases only",
+      run: () =>
+        aurral(api, route, {
+          method: "PUT",
+          json: {
+            artistName: artist.name,
+            monitoring: {
+              monitored: true,
+              useDefault: false,
+              // Keeps the admin's release types and edition, but never the back catalogue.
+              rules: {
+                ...current?.defaultRules,
+                catalog: "none",
+                newReleases: true,
+                topTracks: 0,
+              },
+            },
+          },
+        }),
+    };
+  },
+};
 
 const isDone = (entry) => entry && !["retry", "preview"].includes(entry.status);
 
-async function handleSong(song, { state, api, dryRun }) {
-  const previous = state.songs[song.key];
-  const entry = { artist: song.artist, title: song.title, at: new Date().toISOString() };
+async function attempt(heart, api) {
+  const plan = await HANDLERS[heart.kind](api, heart);
+  if (plan.skip) return plan;
+  const answer = await plan.run();
+  // Aurral uses 503 when it can't read the artist or album right now.
+  if (answer.status === 503) throw new Busy(reason(answer));
+  if (!answer.ok) return { error: reason(answer) };
+  if (answer.body?.alreadyOwned) return { skip: "owned", note: "already owned" };
+  if (heart.kind === "album" && answer.body?.status === "available")
+    return { skip: "owned", note: "album already complete" };
+  return { did: plan.did };
+}
+
+async function handleHeart(heart, { state, api, dryRun }) {
+  const previous = state.songs[heart.key];
+  const entry = {
+    artist: heart.artist,
+    ...(heart.title && { title: heart.title }),
+    at: new Date().toISOString(),
+  };
   if (dryRun) {
     if (previous?.status === "preview") return;
-    const owned = api ? await isOwned(api, song) : false;
-    console.log(`[dry run] Would ${owned ? "skip, already owned" : "request"}: ${label(song)}`);
-    state.songs[song.key] = { ...previous, ...entry, status: previous?.status ?? "preview" };
+    const plan = await HANDLERS[heart.kind](api, heart);
+    console.log(`[dry run] Would ${plan.skip ? `skip, ${plan.note}` : plan.will}: ${label(heart)}`);
+    state.songs[heart.key] = { ...previous, ...entry, status: previous?.status ?? "preview" };
     return;
   }
-  const { result, error } = await askAurral(api, song);
-  if (result) {
-    console.log(result === "owned" ? `Already owned: ${label(song)}` : `Requested ${label(song)}`);
-    state.songs[song.key] = { ...entry, status: result };
+  const { skip, note, did, error } = await attempt(heart, api);
+  if (skip) {
+    console[skip === "unmatched" ? "warn" : "log"](`Skipped, ${note}: ${label(heart)}`);
+    state.songs[heart.key] = { ...entry, status: skip };
+    return;
+  }
+  if (did) {
+    console.log(`${did}: ${label(heart)}`);
+    state.songs[heart.key] = { ...entry, status: "requested" };
     return;
   }
   const attempts = (previous?.attempts ?? 0) + 1;
   const status = attempts >= MAX_ATTEMPTS ? "failed" : "retry";
-  console.warn(`${label(song)}: ${error} (attempt ${attempts} of ${MAX_ATTEMPTS})`);
-  state.songs[song.key] = { ...entry, status, attempts, error };
+  console.warn(`${label(heart)}: ${error} (attempt ${attempts} of ${MAX_ATTEMPTS})`);
+  state.songs[heart.key] = { ...entry, status, attempts, error };
 }
 
-async function syncSource(source, context) {
-  const { settings, state, dataFolder } = context;
-  const songs = await readSongs(source, settings);
-  if (!state.sources[source.id]) {
-    for (const song of songs)
-      state.songs[song.key] ??= { artist: song.artist, title: song.title, status: "existing" };
-    state.sources[source.id] = { startedAt: new Date().toISOString() };
+// Songs keep the marker that version 0.1 wrote, so updating never starts over.
+const marker = (source, kind) => (kind === "song" ? source.id : `${source.id}:${kind}`);
+
+async function syncKind(source, kind, hearts, context) {
+  const { state, dataFolder } = context;
+  // The first look at each kind only notes what is there, also after an update
+  // that adds one.
+  if (!state.sources[marker(source, kind)]) {
+    for (const heart of hearts)
+      state.songs[heart.key] ??= {
+        artist: heart.artist,
+        ...(heart.title && { title: heart.title }),
+        status: "existing",
+      };
+    state.sources[marker(source, kind)] = { startedAt: new Date().toISOString() };
     await saveState(dataFolder, state);
-    console.log(`${source.name}: noted ${songs.length} existing hearts, nothing requested`);
+    console.log(
+      `${source.name}: noted ${count(hearts.length, `existing hearted ${kind}`)}, nothing requested`,
+    );
     return;
   }
-  const waiting = songs.filter((song) => !isDone(state.songs[song.key]));
-  for (const song of waiting) {
-    if (context.left <= 0) {
-      console.warn(`Reached ${MAX_PER_RUN} songs for this run. The rest wait for the next one`);
+  const budget = kind === "song" ? "songs" : "big";
+  const waiting = hearts.filter((heart) => {
+    const entry = state.songs[heart.key];
+    return !isDone(entry) && !(context.dryRun && entry?.status === "preview");
+  });
+  for (const heart of waiting) {
+    if (context.left[budget] <= 0) {
+      console.warn(`Reached the limit for this run. ${source.name} ${kind}s carry on next time`);
       return;
     }
-    // Songs already previewed cost nothing, so they don't use up the run.
-    if (!(context.dryRun && state.songs[song.key]?.status === "preview")) context.left -= 1;
-    await handleSong(song, context);
-    // Saved after every song, so a crash never asks for one twice.
+    context.left[budget] -= 1;
+    try {
+      await handleHeart(heart, context);
+    } catch (error) {
+      if (!(error instanceof Busy)) throw error;
+      console.warn(`${label(heart)}: waiting for the next run. ${error.message}`);
+      continue;
+    }
+    // Saved after every heart, so a crash never asks for one twice.
     await saveState(dataFolder, state);
   }
 }
 
 export default {
   async test({ settings }) {
+    const kinds = wantedKinds(settings);
     const found = [];
     for (const source of activeSources(settings)) {
-      const songs = await readSongs(source, settings);
-      found.push(`${source.name}: ${songs.length} ${source.counts}`);
+      const hearts = await source.read(settings, kinds);
+      found.push(
+        `${source.name}: ${kinds.map((kind) => count(hearts[kind].length, kind)).join(", ")}`,
+      );
     }
-    return { message: `Connected. ${found.join(", ")}` };
+    return { message: `Connected. Hearts found in ${found.join(". ")}` };
   },
 
   async scheduled({ settings, dataFolder, api }) {
-    const dryRun = settings.dryRun !== false;
-    if (!dryRun && !api) throw new Error("Turn on Admin access for this plugin");
+    if (!api) throw new Error("Turn on Admin access for this plugin");
     const context = {
-      settings,
       dataFolder,
       api,
-      dryRun,
-      left: MAX_PER_RUN,
+      dryRun: settings.dryRun !== false,
+      left: { songs: MAX_PER_RUN, big: MAX_BIG_PER_RUN },
       state: await loadState(dataFolder),
     };
+    const kinds = wantedKinds(settings);
     const problems = [];
     // One service being down doesn't hold up the other.
     for (const source of activeSources(settings)) {
       try {
-        await syncSource(source, context);
+        const hearts = await source.read(settings, kinds);
+        for (const kind of kinds) await syncKind(source, kind, hearts[kind], context);
       } catch (error) {
         problems.push(error.message);
       }

@@ -22,6 +22,29 @@ export const maTrack = (id, artist, name, album, { version = "", domain = "spoti
   })),
 });
 
+const mapped = (id, domain, also = []) =>
+  [domain, ...also].map((entry) => ({
+    item_id: `${entry}-${id}`,
+    provider_domain: entry,
+    provider_instance: `${entry}--abc`,
+  }));
+
+export const maAlbum = (id, artist, name, { version = "", also } = {}) => ({
+  name,
+  version,
+  artists: [{ name: artist }],
+  provider_mappings: mapped(id, "spotify", also),
+});
+
+export const maArtist = (id, name, { also } = {}) => ({
+  name,
+  provider_mappings: mapped(id, "spotify", also),
+});
+
+export const starredAlbum = (id, artist, name) => ({ id, name, title: name, album: name, artist });
+
+export const starredArtist = (id, name, musicBrainzId = "") => ({ id, name, musicBrainzId });
+
 export const star = (id, artist, title, album) => ({ id, artist, title, album, duration: 20 });
 
 export async function startFakes(hearts, { port = 0 } = {}) {
@@ -37,15 +60,25 @@ export async function startFakes(hearts, { port = 0 } = {}) {
       for await (const chunk of request) raw += chunk;
       if (request.headers.authorization !== `Bearer ${LOGIN.maToken}`) return reply(401, {});
       const { command, args } = JSON.parse(raw);
-      if (command !== "music/tracks/library_items" || args.favorite !== true) return reply(400, {});
-      return reply(200, hearts.ma.slice(args.offset, args.offset + args.limit));
+      const lists = {
+        "music/tracks/library_items": hearts.ma,
+        "music/albums/library_items": hearts.maAlbums,
+        "music/artists/library_items": hearts.maArtists,
+      };
+      if (!(command in lists) || args.favorite !== true) return reply(400, {});
+      return reply(200, (lists[command] ?? []).slice(args.offset, args.offset + args.limit));
     }
     if (url.pathname === "/rest/getStarred2.view") {
       const query = url.searchParams;
       const token = createHash("md5").update(LOGIN.password + query.get("s")).digest("hex");
       const body =
         query.get("u") === LOGIN.user && query.get("t") === token
-          ? { status: "ok", starred2: { song: hearts.navidrome } }
+          ? { status: "ok", starred2: {
+                song: hearts.navidrome,
+                album: hearts.navidromeAlbums,
+                artist: hearts.navidromeArtists,
+              },
+            }
           : { status: "failed", error: { code: 40, message: "Wrong username or password" } };
       return reply(200, { "subsonic-response": body });
     }
